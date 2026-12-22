@@ -70,6 +70,7 @@ export default function BillingPanel({
   subscriptions,
   invoices,
   stripeEnabled,
+  paystackEnabled = false,
   creditBalancePesewas = 0,
 }: {
   isPremium: boolean;
@@ -77,6 +78,8 @@ export default function BillingPanel({
   subscriptions: Subscription[];
   invoices: Invoice[];
   stripeEnabled: boolean;
+  /** Instant MoMo/card checkout. False when PAYSTACK_SECRET_KEY is absent. */
+  paystackEnabled?: boolean;
   /** Referral credit waiting to be applied to the next purchase. */
   creditBalancePesewas?: number;
 }) {
@@ -84,6 +87,7 @@ export default function BillingPanel({
   const [cardModalPlan, setCardModalPlan] = useState<(typeof PLANS)[number] | null>(null);
   const [momoModalPlan, setMomoModalPlan] = useState<(typeof PLANS)[number] | null>(null);
   const [redirecting, setRedirecting] = useState(false);
+  const [confirmingPayment, setConfirmingPayment] = useState(false);
   // Live totals from the server — the single source of truth for what this
   // account actually pays, so a plan card can never advertise a price the
   // checkout will not honour.
@@ -145,6 +149,58 @@ export default function BillingPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
+  /**
+   * Paystack sends the payer back here with `?paystack=1&reference=…`.
+   *
+   * The reference is the only trustworthy thing in that URL, and even it is
+   * not trusted: the confirm endpoint re-verifies the transaction with
+   * Paystack before anything is activated. This effect only reports the result.
+   *
+   * The webhook is the belt to this braces. Whichever lands first activates the
+   * plan; the other finds an invoice already carrying the reference and does
+   * nothing, so a slow redirect can never charge twice or activate twice.
+   */
+  useEffect(() => {
+    if (searchParams.get("paystack") !== "1") return;
+    const reference = searchParams.get("reference") ?? searchParams.get("trxref");
+    if (!reference) return;
+
+    let alive = true;
+    setConfirmingPayment(true);
+    fetch(`/api/billing/paystack/confirm?reference=${encodeURIComponent(reference)}`)
+      .then(async (res) => ({ ok: res.ok, body: await res.json().catch(() => ({})) }))
+      .then(({ ok, body }) => {
+        if (!alive) return;
+        if (ok && body.ok) {
+          toast.push("Payment confirmed — full access unlocked!", "success");
+        } else if (ok && body.status) {
+          // Paid attempt that did not succeed (failed, abandoned, reversed).
+          toast.push(`That payment did not go through (${body.status}). You have not been charged.`, "info");
+        } else {
+          toast.push(
+            body.error ?? "We could not confirm the payment yet. If money left your account, it will activate automatically — refresh in a minute.",
+            "error",
+          );
+        }
+      })
+      .catch(() => {
+        if (alive) {
+          toast.push("We could not confirm the payment yet. If money left your account, it will activate automatically — refresh in a minute.", "error");
+        }
+      })
+      .finally(() => {
+        if (!alive) return;
+        setConfirmingPayment(false);
+        router.replace("/dashboard/billing");
+        router.refresh();
+      });
+
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
+
   async function startStripeCheckout(planId: PlanId) {
     setRedirecting(true);
     try {
@@ -158,6 +214,31 @@ export default function BillingPanel({
       window.location.href = data.url;
     } catch (err) {
       toast.push(err instanceof Error ? err.message : "Unable to start checkout", "error");
+      setRedirecting(false);
+    }
+  }
+
+  /**
+   * Instant payment: hand off to Paystack and come back to this page.
+   *
+   * Paystack hosts the page that collects the MoMo prompt or the card, so no
+   * payment detail ever touches this app. The amount is computed server-side
+   * from the referral ledger, never from anything typed here.
+   */
+  async function startPaystackCheckout(plan: (typeof PLANS)[number]) {
+    setPickerPlan(null);
+    setRedirecting(true);
+    try {
+      const res = await fetch("/api/billing/paystack/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: plan.id }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.authorizationUrl) throw new Error(data.error ?? "Unable to start the payment");
+      window.location.href = data.authorizationUrl as string;
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : "Unable to start the payment", "error");
       setRedirecting(false);
     }
   }
@@ -183,10 +264,10 @@ export default function BillingPanel({
 
   return (
     <div className="space-y-8">
-      {!stripeEnabled && (
-        <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-xs text-slate-500">
-          Card payments are running in demo checkout mode. Add a <code className="rounded bg-slate-200 px-1 py-0.5">STRIPE_SECRET_KEY</code>{" "}
-          environment variable to accept real Visa/card payments via Stripe Checkout — no code changes needed.
+      {confirmingPayment && (
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5">
+          <p className="text-sm font-bold text-emerald-900">⏳ Confirming your payment…</p>
+          <p className="mt-1 text-sm text-emerald-800">Talking to the payment provider now. This takes a few seconds — please do not close this page.</p>
         </div>
       )}
 
@@ -390,10 +471,28 @@ export default function BillingPanel({
               . Choose how you&apos;d like to pay.
             </p>
 
-            <p className="rounded-xl bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-800">
-              Manual MTN Mobile Money payments are verified against our actual
-              MoMo records before access is activated.
-            </p>
+            {paystackEnabled && (
+              <button
+                type="button"
+                onClick={() => startPaystackCheckout(pickerPlan)}
+                disabled={redirecting}
+                className="flex w-full items-center justify-between rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-4 text-left hover:border-emerald-500 hover:bg-emerald-100 disabled:opacity-70"
+              >
+                <span className="flex items-center gap-3">
+                  <span className="text-2xl">⚡</span>
+                  <span>
+                    <span className="block text-sm font-bold text-slate-900">
+                      Pay now — instant access
+                    </span>
+                    <span className="block text-xs text-slate-600">
+                      MTN MoMo or Visa card · access unlocks the moment payment
+                      clears
+                    </span>
+                  </span>
+                </span>
+                <span className="text-emerald-600">→</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -404,16 +503,28 @@ export default function BillingPanel({
                 <span className="text-2xl">📱</span>
                 <span>
                   <span className="block text-sm font-bold text-slate-900">
-                    MTN Mobile Money
+                    Send MTN Mobile Money manually
                   </span>
                   <span className="block text-xs text-slate-500">
-                    Ghana — send to {MOMO_RECEIVER_NUMBER} — verified within a
-                    few hours
+                    Send to {MOMO_RECEIVER_NUMBER}, then submit the reference —
+                    we check it and activate, usually within the hour
                   </span>
                 </span>
               </span>
               <span className="text-slate-400">→</span>
             </button>
+
+            {paystackEnabled ? (
+              <p className="text-xs leading-5 text-slate-500">
+                Instant payment needs a working MTN MoMo balance or a Visa card.
+                If either fails, the manual option above still works.
+              </p>
+            ) : (
+              <p className="rounded-xl bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-800">
+                Manual MTN Mobile Money payments are verified against our actual
+                MoMo records before access is activated.
+              </p>
+            )}
           </div>
         )}
       </Modal>
