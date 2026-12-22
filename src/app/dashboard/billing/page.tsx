@@ -6,6 +6,7 @@ import BillingPanel from "@/components/billing/BillingPanel";
 import { creditBalance, ensureTables } from "@/lib/referral-credits";
 import type { Invoice, Subscription } from "@/lib/types";
 import { isStripeConfigured } from "@/lib/stripe";
+import { isPaystackConfigured } from "@/lib/paystack";
 import SupportCard from "@/components/contact/SupportCard";
 
 export const dynamic = "force-dynamic";
@@ -66,6 +67,7 @@ export default async function BillingPage() {
         subscriptions={subs}
         invoices={invs}
         stripeEnabled={isStripeConfigured()}
+        paystackEnabled={isPaystackConfigured()}
         creditBalancePesewas={credit.balancePesewas}
       />
       <div className="mt-6">
